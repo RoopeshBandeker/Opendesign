@@ -4,6 +4,7 @@ export const en: Dict = {
   'common.cancel': 'Cancel',
   'common.save': 'Save',
   'common.close': 'Close',
+  'common.clear': 'Clear',
   'common.delete': 'Delete',
   'common.rename': 'Rename',
   'common.preview': 'Preview',
