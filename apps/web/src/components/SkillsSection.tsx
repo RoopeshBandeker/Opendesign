@@ -146,7 +146,7 @@ export function SkillsSection({ cfg, setCfg }: Props) {
     const q = search.toLowerCase().trim();
     return skills.filter((s) => {
       if (modeFilter !== 'all' && s.mode !== modeFilter) return false;
-      if (sourceFilter !== 'all' && s.source !== sourceFilter) return false;
+      if (sourceFilter !== 'all' && (s.source ?? 'built-in') !== sourceFilter) return false;
       if (categoryFilter !== 'all' && s.category !== categoryFilter)
         return false;
       if (!q) return true;
@@ -156,6 +156,13 @@ export function SkillsSection({ cfg, setCfg }: Props) {
       return hay.toLowerCase().includes(q);
     });
   }, [skills, modeFilter, sourceFilter, categoryFilter, search]);
+
+  // Reset source filter to 'all' when the selected source has zero skills
+  useEffect(() => {
+    if (sourceFilter === 'all') return;
+    const count = skills.filter((skill) => (skill.source ?? 'built-in') === sourceFilter).length;
+    if (count === 0) setSourceFilter('all');
+  }, [sourceFilter, skills]);
 
   const ensureBody = useCallback(
     async (id: string) => {
@@ -364,7 +371,9 @@ export function SkillsSection({ cfg, setCfg }: Props) {
             const count =
               s === 'all'
                 ? skills.length
-                : skills.filter((skill) => skill.source === s).length;
+                : skills.filter((skill) => (skill.source ?? 'built-in') === s).length;
+            // Hide source pills with zero count (except 'all')
+            if (s !== 'all' && count === 0) return null;
             return (
               <button
                 key={s}
