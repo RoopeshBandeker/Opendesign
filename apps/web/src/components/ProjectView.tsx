@@ -300,6 +300,7 @@ export function ProjectView({
   const [activeConversationId, setActiveConversationId] = useState<string | null>(
     null,
   );
+  const messagesRef = useRef<ChatMessage[]>([]);
   const [messagesConversationId, setMessagesConversationId] = useState<string | null>(null);
   const [failedMessagesConversationId, setFailedMessagesConversationId] = useState<string | null>(null);
   const [conversationLoadError, setConversationLoadError] = useState<string | null>(null);
@@ -599,6 +600,12 @@ export function ProjectView({
       cancelled = true;
     };
   }, [project.id, activeConversationId, messageLoadRetryNonce]);
+
+  // Mirror messages into a ref so async callbacks (run-status, persistNow)
+  // can read the latest snapshot without stale-closure issues.
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   useEffect(() => {
     return () => {
@@ -1037,18 +1044,17 @@ export function ProjectView({
       persist = false,
       persistOptions?: SaveMessageOptions,
     ): Promise<void> => {
-      let saved: ChatMessage | null = null;
-      setMessages((curr) => {
-        const next = curr.map((m) => {
-          if (m.id !== messageId) return m;
-          const updated = updater(m);
-          saved = updated;
-          return updated;
-        });
-        return next;
-      });
-      if (persist && saved && activeConversationId) {
-        return saveMessage(project.id, activeConversationId, saved, persistOptions);
+      // Run the updater off messagesRef so callers awaiting the returned
+      // saveMessage Promise (terminal refresh, telemetry-finalized persist)
+      // observe a saveMessage call even when React 18 defers setMessages.
+      const current = messagesRef.current.find((m) => m.id === messageId);
+      const updated = current ? updater(current) : null;
+      if (updated) {
+        messagesRef.current = messagesRef.current.map((m) => (m.id === messageId ? updated : m));
+      }
+      setMessages((curr) => curr.map((m) => (m.id === messageId ? updater(m) : m)));
+      if (persist && updated && activeConversationId) {
+        return saveMessage(project.id, activeConversationId, updated, persistOptions);
       }
       return Promise.resolve();
     },
