@@ -300,6 +300,7 @@ export function ProjectView({
   const [activeConversationId, setActiveConversationId] = useState<string | null>(
     null,
   );
+  const messagesRef = useRef<ChatMessage[]>([]);
   const [messagesConversationId, setMessagesConversationId] = useState<string | null>(null);
   const [failedMessagesConversationId, setFailedMessagesConversationId] = useState<string | null>(null);
   const [conversationLoadError, setConversationLoadError] = useState<string | null>(null);
@@ -599,6 +600,12 @@ export function ProjectView({
       cancelled = true;
     };
   }, [project.id, activeConversationId, messageLoadRetryNonce]);
+
+  // Mirror messages into a ref so async callbacks (run-status, persistNow)
+  // can read the latest snapshot without stale-closure issues.
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   useEffect(() => {
     return () => {
@@ -1013,21 +1020,19 @@ export function ProjectView({
   ]);
 
   const persistMessage = useCallback(
-    (m: ChatMessage, options?: SaveMessageOptions) => {
-      if (!activeConversationId) return;
-      void saveMessage(project.id, activeConversationId, m, options);
+    (m: ChatMessage, options?: SaveMessageOptions): Promise<void> => {
+      if (!activeConversationId) return Promise.resolve();
+      return saveMessage(project.id, activeConversationId, m, options);
     },
     [project.id, activeConversationId],
   );
 
   const persistMessageById = useCallback(
-    (messageId: string, options?: SaveMessageOptions) => {
-      if (!activeConversationId) return;
-      setMessages((curr) => {
-        const found = curr.find((m) => m.id === messageId);
-        if (found) void saveMessage(project.id, activeConversationId, found, options);
-        return curr;
-      });
+    (messageId: string, options?: SaveMessageOptions): Promise<void> => {
+      if (!activeConversationId) return Promise.resolve();
+      const found = messagesRef.current.find((m) => m.id === messageId);
+      if (!found) return Promise.resolve();
+      return saveMessage(project.id, activeConversationId, found, options);
     },
     [project.id, activeConversationId],
   );
@@ -1038,20 +1043,20 @@ export function ProjectView({
       updater: (message: ChatMessage) => ChatMessage,
       persist = false,
       persistOptions?: SaveMessageOptions,
-    ) => {
-      setMessages((curr) => {
-        let saved: ChatMessage | null = null;
-        const next = curr.map((m) => {
-          if (m.id !== messageId) return m;
-          const updated = updater(m);
-          saved = updated;
-          return updated;
-        });
-        if (persist && saved && activeConversationId) {
-          void saveMessage(project.id, activeConversationId, saved, persistOptions);
-        }
-        return next;
-      });
+    ): Promise<void> => {
+      // Run the updater off messagesRef so callers awaiting the returned
+      // saveMessage Promise (terminal refresh, telemetry-finalized persist)
+      // observe a saveMessage call even when React 18 defers setMessages.
+      const current = messagesRef.current.find((m) => m.id === messageId);
+      const updated = current ? updater(current) : null;
+      if (updated) {
+        messagesRef.current = messagesRef.current.map((m) => (m.id === messageId ? updated : m));
+      }
+      setMessages((curr) => curr.map((m) => (m.id === messageId ? updater(m) : m)));
+      if (persist && updated && activeConversationId) {
+        return saveMessage(project.id, activeConversationId, updated, persistOptions);
+      }
+      return Promise.resolve();
     },
     [project.id, activeConversationId],
   );
@@ -1244,6 +1249,7 @@ export function ProjectView({
             true,
           );
           completedReattachRunsRef.current.add(runId);
+          onProjectsRefresh();
           continue;
         }
         updateMessageById(
@@ -1270,13 +1276,13 @@ export function ProjectView({
             persistMessageById(message.id);
           }, 500);
         };
-        const persistNow = (options?: SaveMessageOptions) => {
+        const persistNow = (options?: SaveMessageOptions): Promise<void> => {
           if (persistTimer) {
             clearTimeout(persistTimer);
             persistTimer = null;
           }
           textBuffer.flush();
-          persistMessageById(message.id, options);
+          return persistMessageById(message.id, options);
         };
         const textBuffer = createBufferedTextUpdates({
           updateMessage: (updater) => updateMessageById(message.id, updater),
@@ -1303,7 +1309,7 @@ export function ProjectView({
               textBuffer.flush();
               textBuffer.cancel();
               unregisterTextBuffer();
-              updateMessageById(
+              const saved = updateMessageById(
                 message.id,
                 (prev) => ({ ...prev, runStatus: 'succeeded', endedAt: prev.endedAt ?? Date.now() }),
                 true,
@@ -1313,9 +1319,9 @@ export function ProjectView({
               reattachCancelControllersRef.current.delete(runId);
               clearActiveRunRefs(reattachConversationId, controller, cancelController);
               clearStreamingMarker(reattachConversationId);
-              persistNow({ telemetryFinalized: true });
+              const persisted = persistNow({ telemetryFinalized: true });
               void refreshProjectFiles();
-              onProjectsRefresh();
+              void Promise.allSettled([saved, persisted]).then(() => onProjectsRefresh());
             },
             onError: (err) => {
               textBuffer.flush();
@@ -1323,7 +1329,7 @@ export function ProjectView({
               unregisterTextBuffer();
               setError(err.message);
               appendAssistantErrorEvent(message.id, err.message);
-              updateMessageById(
+              const saved = updateMessageById(
                 message.id,
                 (prev) => ({ ...prev, runStatus: 'failed', endedAt: prev.endedAt ?? Date.now() }),
                 true,
@@ -1333,12 +1339,13 @@ export function ProjectView({
               reattachCancelControllersRef.current.delete(runId);
               clearActiveRunRefs(reattachConversationId, controller, cancelController);
               clearStreamingMarker(reattachConversationId);
-              persistNow({ telemetryFinalized: true });
+              const persisted = persistNow({ telemetryFinalized: true });
+              void Promise.allSettled([saved, persisted]).then(() => onProjectsRefresh());
             },
           },
           onRunStatus: (runStatus) => {
             textBuffer.flush();
-            updateMessageById(
+            const saved = updateMessageById(
               message.id,
               (prev) => ({
                 ...prev,
@@ -1347,6 +1354,7 @@ export function ProjectView({
               }),
               true,
             );
+            let persisted: Promise<void> = Promise.resolve();
             if (runStatus === 'canceled') {
               textBuffer.cancel();
               unregisterTextBuffer();
@@ -1356,6 +1364,9 @@ export function ProjectView({
               clearActiveRunRefs(reattachConversationId, controller, cancelController);
               clearStreamingMarker(reattachConversationId);
               persistNow({ telemetryFinalized: true });
+            }
+            if (isTerminalRunStatus(runStatus)) {
+              void Promise.allSettled([saved, persisted]).then(() => onProjectsRefresh());
             }
           },
           onRunEventId: (lastRunEventId) => {
@@ -1369,12 +1380,13 @@ export function ProjectView({
               const msg = err instanceof Error ? err.message : String(err);
               setError(msg);
               appendAssistantErrorEvent(message.id, msg);
-              updateMessageById(
+              const saved = updateMessageById(
                 message.id,
                 (prev) => ({ ...prev, runStatus: 'failed', endedAt: prev.endedAt ?? Date.now() }),
                 true,
                 { telemetryFinalized: true },
               );
+              void saved.then(() => onProjectsRefresh());
             }
           })
           .finally(() => {
@@ -1745,12 +1757,11 @@ export function ProjectView({
           clearActiveRunRefs(runConversationId, controller, cancelController);
           clearStreamingMarker(runConversationId);
           updateConversationLatestRun('failed', endedAt);
-          setMessages((curr) => {
-            const finalized = curr.find((m) => m.id === assistantId);
-            if (finalized) persistMessage(finalized, { telemetryFinalized: true });
-            return curr;
-          });
+          let persisted: Promise<void> = Promise.resolve();
+          const finalized = messagesRef.current.find((m) => m.id === assistantId);
+          if (finalized) persisted = persistMessage(finalized, { telemetryFinalized: true });
           void refreshProjectFiles();
+          void persisted.then(() => onProjectsRefresh());
         },
       };
 
@@ -1783,7 +1794,7 @@ export function ProjectView({
           },
           onRunStatus: (runStatus) => {
             const endedAt = isTerminalRunStatus(runStatus) ? Date.now() : undefined;
-            updateMessageById(
+            const saved = updateMessageById(
               assistantId,
               (prev) => ({
                 ...prev,
@@ -1797,6 +1808,7 @@ export function ProjectView({
             if (isTerminalRunStatus(runStatus)) {
               clearActiveRunRefs(runConversationId, controller, cancelController);
               clearStreamingMarker(runConversationId);
+              void saved.then(() => onProjectsRefresh());
             }
           },
           onRunEventId: (lastRunEventId) => {
